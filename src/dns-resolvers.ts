@@ -30,6 +30,29 @@ function prepareDnsRecord(record: DnsRecord): DnsRecord {
 	return record
 }
 
+type DnsJsonResponse = {
+	Status: number
+	Answer?: { name: string, type: number, TTL: number, data: string }[]
+}
+
+async function parseDnsResponse(response: Response, name: string): Promise<DnsRecord[]> {
+	if (!response.ok) {
+		throw new Error(`Error fetching DNS records for ${name}: ${response.status} ${response.statusText}`)
+	}
+
+	const { Status, Answer } = await response.json() as DnsJsonResponse
+	if (Status === 3) return [] // NXDOMAIN
+	if (Status !== 0) throw new Error(`DNS lookup failed for ${name} (RCODE ${Status})`)
+
+	// A negative answer may include the parent zone's SOA in Authority.
+	return (Answer ?? []).map(record => prepareDnsRecord({
+		name: record.name,
+		type: (dnsTypeNumbers[record.type] || record.type) as DnsRecordType,
+		ttl: record.TTL,
+		data: record.data,
+	}))
+}
+
 export async function dnsRecordsCloudflare(name: string, type?: DnsRecordType): Promise<DnsRecord[]> {
 	const cloudflareDnsUrl = new URL('https://cloudflare-dns.com/dns-query')
 	cloudflareDnsUrl.searchParams.set('name', name)
@@ -44,18 +67,7 @@ export async function dnsRecordsCloudflare(name: string, type?: DnsRecordType): 
 		}
 	})
 
-	if (!re.ok) {
-		throw new Error(`Error fetching DNS records for ${name}: ${re.status} ${re.statusText}`)
-	}
-
-	const json: any = await re.json()
-	const records: DnsRecord[] = (json.Answer || json.Authority || []).map((record: any) => {
-		const type = dnsTypeNumbers[record.type] || record.type
-
-		return prepareDnsRecord({ name: record.name, type, ttl: record.TTL, data: record.data })
-	})
-
-	return records
+	return parseDnsResponse(re, name)
 }
 
 export async function dnsRecordsGoogle(name: string, type?: DnsRecordType): Promise<DnsRecord[]> {
@@ -68,21 +80,7 @@ export async function dnsRecordsGoogle(name: string, type?: DnsRecordType): Prom
 
 	const re = await fetch(googleDnsUrl)
 
-	if (!re.ok) {
-		throw new Error(`Error fetching DNS records for ${name}: ${re.status} ${re.statusText}`)
-	}
-
-	const json: any = await re.json()
-	const records: DnsRecord[] = (json.Answer || json.Authority || []).map((record: any) => {
-		return prepareDnsRecord({
-			name: record.name,
-			type: dnsTypeNumbers[record.type] || record.type,
-			ttl: record.TTL,
-			data: record.data,
-		})
-	})
-
-	return records
+	return parseDnsResponse(re, name)
 }
 
 /**
@@ -217,7 +215,7 @@ export async function dnsRecordsNodeDns(name: string, type?: DnsRecordType): Pro
 			const foundRecords = await dns.resolveTxt(name)
 
 			foundRecords.forEach(record => {
-				dnsRecords.push({ name, type, ttl: 0, data: record.join(' ') })
+				dnsRecords.push({ name, type, ttl: 0, data: record.join('') })
 			})
 		} else if (type === 'CAA') {
 			const foundRecords = await dns.resolveCaa(name)

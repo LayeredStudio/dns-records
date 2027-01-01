@@ -35,141 +35,79 @@ export type GetAllDnsRecordsOptions = {
  * @returns ReadableStream of DNS records.
  */
 export function getAllDnsRecordsStream(domain: string, options?: GetAllDnsRecordsOptions): ReadableStream {
-	options = {
-		subdomains: [],
-		commonSubdomainsCheck: true,
-		...(options || {}),
-	}
-
 	domain = validatedDomain(domain)
 
-	const encoder = new TextEncoder();
-	const { readable, writable } = new TransformStream();
-	const writer = writable.getWriter();
+	const encoder = new TextEncoder()
+	const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+	const writer = writable.getWriter()
+	const emitted = new Set<string>()
+	const scheduled = new Set<string>()
+	const pending: string[] = []
+	let cancelled = false
+	writer.closed.catch(() => { cancelled = true })
 
-	// List of unique records sent, to avoid duplicates
-	const recordsHashes: Set<String> = new Set()
-
-	// records that can expose subdomains
-	const subdomainsChecked: Set<String> = new Set()
-	const subdomainsExtra: String[] = []
-	if (options.subdomains) {
-		subdomainsExtra.push(...options.subdomains)
-	}
-	if (options.commonSubdomainsCheck) {
-		subdomainsExtra.push(...subdomainsRecords)
-	}
-
-	const sendRecord = (record: DnsRecord) => {
-		const hash = `${record.name}-${record.type}-${record.data}`
-
-		if (!recordsHashes.has(hash) && record.name.endsWith(domain)) {
-			recordsHashes.add(hash)
-			writer.write(encoder.encode([ record.name, record.ttl, 'IN', record.type, record.data ].join('\t')));
+	const schedule = (value: string) => {
+		const name = value.toLowerCase().replace(/\.$/, '')
+		if (name.endsWith(`.${domain}`) && !scheduled.has(name)) {
+			scheduled.add(name)
+			pending.push(name)
 		}
 	}
 
-	let runningChecks = 5
-
-	const sendRecords = (records: DnsRecord[]) => {
-		records.forEach(r => sendRecord(r))
-
-		reqDone()
+	for (const label of options?.subdomains ?? []) {
+		if (label) schedule(`${label}.${domain}`)
+	}
+	if (options?.commonSubdomainsCheck ?? true) {
+		for (const label of subdomainsRecords) schedule(`${label}.${domain}`)
 	}
 
-	const reqDone = () => {
-		// if we have all the records, check for subdomains
-		if (--runningChecks === 0) {
+	const sendRecords = async (records: DnsRecord[]) => {
+		for (const record of records) {
+			const name = record.name.toLowerCase().replace(/\.$/, '')
+			if (name !== domain && !name.endsWith(`.${domain}`)) continue
 
-			// check for A,AAAA,CNAME subdomains
-			while (subdomainsExtra.length) {
-				const subdomain = subdomainsExtra.shift()
+			const hash = JSON.stringify([name, record.type, record.data])
+			if (emitted.has(hash)) continue
+			emitted.add(hash)
 
-				if (subdomain && !subdomainsChecked.has(subdomain)) {
-					runningChecks++
-					subdomainsChecked.add(subdomain)
-					getDnsRecords(`${subdomain}.${domain}`, undefined, options.resolver).then(records => {
-						sendRecords(records)
-
-						// check for extra subdomains in CNAME records
-						records.filter(record => record.type === 'CNAME').forEach(record => addSubdomain(record.data))
-					})
+			if (record.type === 'NS' || record.type === 'CNAME') {
+				schedule(record.data)
+			} else if (record.type === 'MX') {
+				const exchange = record.data.split(/\s+/)[1]
+				if (exchange) schedule(exchange)
+			} else if (record.type === 'TXT' && record.data.includes('v=spf1')) {
+				for (const term of record.data.split(/\s+/)) {
+					if (/^(include|a|mx):/.test(term)) schedule(term.slice(term.indexOf(':') + 1))
 				}
 			}
 
-			//todo check for txt records for subdomains
-		}
-
-		if (runningChecks === 0) {
-			writer.close()
+			await writer.write(encoder.encode([name, record.ttl, 'IN', record.type, record.data].join('\t')))
 		}
 	}
 
-	const addSubdomain = (value: string) => {
-		value = value.endsWith('.') ? value.slice(0, -1) : value
+	const lookup = async (name: string, type?: DnsRecordType) => {
+		// Optional lookups can fail independently. Keep the successful answers.
+		const records = await getDnsRecords(name, type, options?.resolver).catch(() => [])
+		if (!cancelled) await sendRecords(records)
+	}
 
-		if (value.endsWith(`.${domain}`)) {
-			const subdomain = value.replace(`.${domain}`, '')
-			if (!subdomainsExtra.includes(subdomain) && !subdomainsChecked.has(subdomain)) {
-				subdomainsExtra.push(subdomain)
-			}
+	const discover = async () => {
+		const ns = await getDnsRecords(domain, 'NS', options?.resolver)
+		if (cancelled || !ns.length) return
+		await sendRecords(ns)
+
+		const types: DnsRecordType[] = ['SOA', 'A', 'AAAA', 'MX', 'TXT']
+		await Promise.all(types.map(type => lookup(domain, type)))
+
+		// Each batch finishes scheduling its CNAME targets before we check for more work.
+		while (!cancelled && pending.length) {
+			await Promise.all(pending.splice(0).map(name => lookup(name)))
 		}
 	}
 
-	// first check - NS records
-	getDnsRecords(domain, 'NS', options.resolver).then(nsRecords => {
-		if (nsRecords.length) {
-			nsRecords.forEach(r => {
-				sendRecord(r)
-
-				if (r.data.includes(domain)) {
-					addSubdomain(r.data)
-				}
-			})
-
-			getDnsRecords(domain, 'SOA', options.resolver).then(sendRecords)
-			//getDnsRecords(domain, 'CAA').then(sendRecords)
-			getDnsRecords(domain, 'A', options.resolver).then(sendRecords)
-			getDnsRecords(domain, 'AAAA', options.resolver).then(sendRecords)
-
-			getDnsRecords(domain, 'MX', options.resolver).then(records => {
-				records.forEach(r => {
-					if (r.data.includes(domain)) {
-						const parts: String[] = r.data.split(' ')
-
-						if (parts.length > 1) {
-							addSubdomain(String(parts[1]))
-						}
-					}
-				})
-
-				sendRecords(records)
-			})
-
-			getDnsRecords(domain, 'TXT', options.resolver).then(records => {
-				records.forEach(r => {
-					// extract subdomains from SPF records
-					// https://datatracker.ietf.org/doc/html/rfc7208
-					if (r.data.includes('v=spf1') && r.data.includes(domain)) {
-						r.data.split(' ').forEach(spf => {
-							if (spf.startsWith('include:') && spf.endsWith(domain)) {
-								addSubdomain(spf.replace('include:', ''))
-							} else if (spf.startsWith('a:') && spf.endsWith(domain)) {
-								addSubdomain(spf.replace('a:', ''))
-							} else if (spf.startsWith('mx:') && spf.endsWith(domain)) {
-								addSubdomain(spf.replace('mx:', ''))
-							}
-						})
-					}
-				})
-
-				sendRecords(records)
-			})
-		} else {
-			// if there's no NS records, we can't get any other records, so close the stream
-			writer.close()
-		}
-	})
+	void discover()
+		.then(() => writer.close())
+		.catch(error => writer.abort(error))
 
 	return readable
 }
@@ -240,7 +178,7 @@ export function parseDnsRecord(record: string|Uint8Array): DnsRecord {
 		name: String(parts[0]),
 		ttl: Number(parts[1]),
 		type: String(parts[3]) as DnsRecordType,
-		data: String(parts[4]),
+		data: parts.slice(4).join('\t'),
 	}
 }
 
