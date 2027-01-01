@@ -4,29 +4,51 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish-npm:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@7
         with:
-          node-version: latest
+          persist-credentials: false
+      - uses: actions/setup-node@7
+        with:
+          node-version: 26
+          check-latest: true
+          package-manager-cache: false
           registry-url: https://registry.npmjs.org/
-      - run: npm ci
-      - run: npm run build
-      - run: npm publish
+      - run: npm ci --ignore-scripts
+      - name: Build from a clean output directory
+        run: |
+          rm -rf dist
+          npm run build
+          rm -f dist/*.test.js dist/*.test.d.ts
+      - run: npm publish --access public --ignore-scripts
 
   publish-jsr:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
-
     steps:
-      - uses: actions/checkout@v4
-      - run: npx jsr publish
+      - uses: actions/checkout@7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@7
+        with:
+          node-version: 26
+          check-latest: true
+          package-manager-cache: false
+      - run: npx --yes jsr publish
