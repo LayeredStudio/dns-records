@@ -1,6 +1,6 @@
 {
   "name": "@layered/dns-records",
   "license": "MIT",
-  "version": "2.4.2",
+  "version": "2.4.3",
   "exports": "./src/index.ts"
 }
